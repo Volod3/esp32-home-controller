@@ -12,15 +12,13 @@
 import ctypes
 import json
 import os
-import subprocess
 import sys
 import tkinter as tk
 from tkinter import ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIB = os.path.join(HERE, "build", "libemu.so")
-SRC = [os.path.join(HERE, "..", "src", "main.cpp"), os.path.join(HERE, "..", "src", "web_page.h"),
-       os.path.join(HERE, "emu.cpp"), os.path.join(HERE, "shim", "emu_hal.h")]
+sys.path.insert(0, HERE)
+from emu_build import LIB, build_if_needed   # noqa: E402  (збірка — окремо, без tkinter)
 
 ZOOM = 4
 try:
@@ -28,15 +26,6 @@ try:
 except ImportError:
     Image = None
 BG, PANEL, FG, MUTED, ACC = "#0b0f17", "#131a26", "#e8eef8", "#8a97ad", "#5b9cff"
-
-
-def build_if_needed():
-    stale = not os.path.exists(LIB) or any(os.path.getmtime(s) > os.path.getmtime(LIB) for s in SRC if os.path.exists(s))
-    if stale:
-        print("Збираю емулятор (прошивка змінилась)...")
-        r = subprocess.run(["bash", os.path.join(HERE, "build.sh")])
-        if r.returncode:
-            sys.exit("Збірка не вдалась")
 
 
 class Emulator:

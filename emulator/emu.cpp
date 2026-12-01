@@ -1,6 +1,7 @@
 // Емулятор контролера: справжня прошивка src/main.cpp, зібрана для ПК.
 // Python-вікно (emulator.py) керує нею через C-функції emu_* нижче.
 #include "emu_hal.h"
+#include <condition_variable>
 
 EmuState        emu;
 HardwareSerial  Serial(false), Serial2(true);
@@ -136,6 +137,27 @@ static void emuFakeWeather() {
 static std::mutex gStateMu;
 static std::string gState;
 
+// Запити веб-меню (/api/set, /api/act, /api/state) — виконуються в потоці прошивки між loop(), без гонок
+static std::mutex gApiMu;
+static std::condition_variable gApiCv;
+static bool gApiReq = false, gApiDone = false;
+static std::string gApiPath, gApiOut;
+static std::map<std::string, std::string> gApiArgs;
+
+static void serveApi() {
+  std::unique_lock<std::mutex> lk(gApiMu);
+  if (!gApiReq || gApiDone) return;
+  web.setArgs(gApiArgs);
+  emu.lastBody.clear();
+  if      (gApiPath == "/api/set")   webSet();
+  else if (gApiPath == "/api/act")   webAct();
+  else if (gApiPath == "/api/fc")    webFc();
+  else                               webState();
+  gApiOut = emu.lastBody;
+  gApiDone = true;
+  gApiCv.notify_all();
+}
+
 static void fwThread() {
   for (;;) {
     try {
@@ -144,6 +166,7 @@ static void fwThread() {
       uint32_t tState = 0;
       for (;;) {
         loop();
+        serveApi();
         if (millis() - tState >= 250) {                         // стан для бічної панелі (той самий JSON, що в веб-меню)
           tState = millis();
           webState();
@@ -204,6 +227,32 @@ int emu_state(char* out, int n) {
   snprintf(out, n, "%s", gState.c_str());
   return (int)gState.size();
 }
+
+// Веб-меню плати: path = /api/state | /api/set | /api/act | /api/fc, query = "k=nt&v=60" (без кодування %xx)
+int emu_api(const char* path, const char* query, char* out, int n) {
+  std::unique_lock<std::mutex> lk(gApiMu);
+  gApiPath = path; gApiArgs.clear();
+  std::string q = query ? query : "";
+  size_t i = 0;
+  while (i <= q.size() && !q.empty()) {
+    size_t a = q.find('&', i); if (a == std::string::npos) a = q.size();
+    std::string kv = q.substr(i, a - i);
+    size_t e = kv.find('=');
+    if (!kv.empty()) gApiArgs[kv.substr(0, e)] = e == std::string::npos ? "" : kv.substr(e + 1);
+    i = a + 1;
+    if (a >= q.size()) break;
+  }
+  gApiReq = true; gApiDone = false;
+  gApiCv.wait_for(lk, std::chrono::seconds(5), [] { return gApiDone; });
+  bool ok = gApiDone;
+  gApiReq = false; gApiDone = false;
+  if (!ok) return -1;
+  snprintf(out, n, "%s", gApiOut.c_str());
+  return (int)gApiOut.size();
+}
+
+// сторінка веб-меню (та сама, що віддає плата)
+const char* emu_web_page() { return WEB_PAGE; }
 
 // колір стрічки: повертає 1, якщо світиться
 int emu_led(int* rgb) { rgb[0] = emu.ledR; rgb[1] = emu.ledG; rgb[2] = emu.ledB; return emu.ledOn; }

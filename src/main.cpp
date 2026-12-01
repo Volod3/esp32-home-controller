@@ -122,11 +122,13 @@
 #define SUN_DATA_MAX_AGE_MS    (36UL * 3600UL * 1000UL)   // скільки діють старі дані, якщо нема інтернету
 #define DEF_SWITCH_DELAY_SEC   8        // стан має триматись стільки секунд
 
-// --- Нічне вимкнення (тільки режим "Авто") ---
-#define NIGHT_OFF_RELAYS       0x01     // до яких реле застосовувати: біт0 = Р1, біт1 = Р2, біт2 = Р3
+// --- Нічне вимкнення: з HH:MM до HH:MM вибрані виходи вимкнені (і в "Авто", і в "Увімк") ---
+#define DEF_NIGHT_MASK         0x01     // що вимикати: біт0 = Р1, біт1 = Р2, біт2 = Р3, біт3 = LED-стрічка
+#define NIGHT_BIT_STRIP        3        // біт LED-стрічки в масці
+#define NIGHT_OUTS             (NUM_RELAYS + 1)   // 3 реле + стрічка
 #define DEF_NIGHT_OFF          0        // за замовч.: 1 = увімкнено, 0 = вимкнено
 #define DEF_NIGHT_OFF_HOUR     0        // година вимкнення (0 = опівночі)
-#define NIGHT_RESET_MIN        30       // скільки хвилин має бути світло, щоб скинути нічне вимкнення
+#define DEF_NIGHT_ON_HOUR      7        // година, коли знову вмикається (для нових плат; старі — як було, +12 год)
 
 // --- Світлодіодна стрічка (Pro Micro). Ефекти рахує ESP32, Pro Micro отримує "LED,r,g,b" ---
 #define LED_ENABLE             1
@@ -206,6 +208,13 @@ static uint16_t lightThr[3]   = {DEF_LT1_MV, DEF_LT2_MV, DEF_LT3_MV};  // меж
 static bool     sunGate       = DEF_SUN_GATE;   // true = блокувати вмикання вдень за прогнозом
 static bool     nightOff      = DEF_NIGHT_OFF;  // true = нічне вимкнення Авто-реле
 static uint8_t  nightHour     = DEF_NIGHT_OFF_HOUR;
+static uint8_t  nightMin      = 0;                     // хвилини часу вимкнення
+static uint8_t  nightEndH     = DEF_NIGHT_ON_HOUR;     // коли знову вмикається
+static uint8_t  nightEndM     = 0;
+static uint8_t  nightMask     = DEF_NIGHT_MASK;        // що вимикати (див. DEF_NIGHT_MASK)
+static bool     nightLed      = false;                 // LED-стрічка вимкнена на цю ніч
+static bool     nightSkip[NIGHT_OUTS] = {false, false, false, false};  // увімкнули вручну вночі — до ранку не чіпати
+static uint8_t  nightPrevMode[NIGHT_OUTS] = {255, 255, 255, 255};
 static bool     nightLatch[NUM_RELAYS] = {false, false, false}; // true = реле вже вимкнене на цю ніч
 
 // LED-стрічка: mode = MODE_AUTO/OFF/ON. "Увімк" = стан День (brN/fxN).
@@ -408,6 +417,11 @@ static void loadPrefs() {
   sunGate        = prefs.getBool("sun", DEF_SUN_GATE);
   nightOff       = prefs.getBool("nof", DEF_NIGHT_OFF);
   nightHour      = prefs.getUChar("noh", DEF_NIGHT_OFF_HOUR);
+  nightMin       = prefs.getUChar("nomi", 0);
+  // старі плати без "neh": раніше вікно було фіксоване, 12 год від вимкнення
+  nightEndH      = prefs.getUChar("neh", prefs.isKey("noh") ? (uint8_t)((nightHour + 12) % 24) : DEF_NIGHT_ON_HOUR);
+  nightEndM      = prefs.getUChar("nem", 0);
+  nightMask      = prefs.getUChar("nmask", DEF_NIGHT_MASK);
   ldrLo          = prefs.getFloat("lo", 0);
   ldrHi          = prefs.getFloat("hi", 0);
   ledCfg.mode    = prefs.getUChar("lmode", MODE_AUTO);
@@ -441,6 +455,10 @@ static void loadPrefs() {
     fixThresholds(i);
   }
   if (nightHour > 23) nightHour = DEF_NIGHT_OFF_HOUR;
+  if (nightMin > 59)  nightMin = 0;
+  if (nightEndH > 23) nightEndH = DEF_NIGHT_ON_HOUR;
+  if (nightEndM > 59) nightEndM = 0;
+  nightMask &= (1 << NIGHT_OUTS) - 1;
   fixLightThr(-1);
   sleepSec       = constrain(sleepSec, 10, 600);
   switchDelaySec = constrain(switchDelaySec, 1, 120);
@@ -467,6 +485,10 @@ static void saveSettings() {
   prefs.putBool("sun", sunGate);
   prefs.putBool("nof", nightOff);
   prefs.putUChar("noh", nightHour);
+  prefs.putUChar("nomi", nightMin);
+  prefs.putUChar("neh", nightEndH);
+  prefs.putUChar("nem", nightEndM);
+  prefs.putUChar("nmask", nightMask);
   prefs.putUChar("lmode", ledCfg.mode);
   prefs.putUChar("lbrn",  ledCfg.brN);
   prefs.putUChar("lfxn",  ledCfg.fxN);
@@ -1040,21 +1062,35 @@ static void updateDark() {
   }
 }
 
-// Нічне вимкнення: реле в Авто вимкнене від nightHour протягом NIGHT_WINDOW_H годин (напр. 00:00..12:00).
-// Раніше "защіпка" ставилась лише в ту хвилину, коли годинник переходив на nightHour, і тільки якщо
-// саме тоді було темно. Якщо в цю мить LDR бачив світло (інша лампа, затримка перемикання) —
-// реле вмикалось пізніше вночі і горіло до ранку. Тепер діє все вікно.
-#define NIGHT_WINDOW_H 12
+// Нічне вимкнення: вибрані виходи (nightMask) вимкнені з nightHour:nightMin до nightEndH:nightEndM —
+// і в "Авто", і в "Увімк" (гірлянду зазвичай вмикають вручну). Діє все вікно, а не лише хвилина
+// переходу: інакше реле, яке в ту мить не було темним, вмикалось пізніше і горіло до ранку.
+// Увімкнули щось вручну вже вночі (режим змінено на "Увімк") — до кінця вікна його не вимикаємо.
+static bool nightInWindow(const struct tm& t) {
+  int s = nightHour * 60 + nightMin, e = nightEndH * 60 + nightEndM, n = t.tm_hour * 60 + t.tm_min;
+  if (s == e) return false;                    // однаковий час — вікна нема
+  return ((n - s + 1440) % 1440) < ((e - s + 1440) % 1440);
+}
+
 static void updateNightOff() {
   if (!nightOff) {
+    for (int i = 0; i < NIGHT_OUTS; i++) { nightSkip[i] = false; nightPrevMode[i] = 255; }
     for (int i = 0; i < NUM_RELAYS; i++) nightLatch[i] = false;
+    nightLed = false;
     return;
   }
   struct tm t;
   if (!localNow(t)) return;                    // час невідомий — лишаємо як було
-  bool inWin = ((t.tm_hour - nightHour + 24) % 24) < NIGHT_WINDOW_H;
-  for (int i = 0; i < NUM_RELAYS; i++)
-    nightLatch[i] = ((NIGHT_OFF_RELAYS >> i) & 1) && inWin;
+  bool inWin = nightInWindow(t);
+  for (int i = 0; i < NIGHT_OUTS; i++) {
+    uint8_t mode = i < NUM_RELAYS ? relayMode[i] : ledCfg.mode;
+    if (!inWin) nightSkip[i] = false;
+    else if (nightPrevMode[i] != 255 && mode != nightPrevMode[i] && mode == MODE_ON) nightSkip[i] = true;
+    nightPrevMode[i] = mode;
+    bool latch = ((nightMask >> i) & 1) && inWin && !nightSkip[i];
+    if (i < NUM_RELAYS) nightLatch[i] = latch;
+    else                nightLed = latch;
+  }
 }
 
 static void updateSensors() {
@@ -1101,7 +1137,7 @@ static uint8_t effectiveMode(int i) { return (allOff || deepOff) ? MODE_OFF : re
 static void applyRelays() {
   for (int i = 0; i < NUM_RELAYS; i++) {
     uint8_t m = effectiveMode(i);
-    bool on = (m == MODE_ON) || (m == MODE_AUTO && relayDark[i] && !nightLatch[i]);
+    bool on = !nightLatch[i] && ((m == MODE_ON) || (m == MODE_AUTO && relayDark[i]));
     if (on != relayOn[i]) relayWrite(i, on);
   }
 }
@@ -1208,6 +1244,7 @@ static bool ledIsDark() {
 static void ledTarget(bool& on, uint8_t& pct, uint8_t& fx) {
   on = false; pct = 0; fx = 0;
   if (allOff || deepOff) return;
+  if (nightLed && ledPreview < 0) return;        // нічне вимкнення (перегляд ефекту в меню — показуємо)
   const LedCfg& c = ledCfg;
   bool dark;
   if (ledPreview >= 0)             { dark = ledPreview == 1; }
@@ -2371,36 +2408,56 @@ static const char* wifiWord(int q) {
 static void setAp(bool on);
 
 // ---- Settings ----
-#define SET_N 12
+// Порядок рядків. Нічне вимкнення: час вимкнення, час увімкнення і що вимикати (кілька пунктів).
+enum : uint8_t { S_SLEEP = 0, S_DELAY, S_CAL, S_SUN, S_NIGHT, S_N_FROM, S_N_TO, S_N_OUT0, S_N_OUT1, S_N_OUT2, S_N_STRIP,
+                 S_LDR_RESET, S_LMAN, S_LT1, S_LT2, S_LT3, S_FW, SET_N };
+static const char* const NIGHT_OUT_LBL[NIGHT_OUTS] = {" вимк. RGB", " вимк. LED", " вимк. гірлянду", " вимк. стрічку"};
 static uint8_t kindSet(int i) {
-  if (i <= 1 || i == 5 || (i >= 8 && i <= 10)) return RK_EDIT;
-  if (i <= 4 || i == 7) return RK_TOGGLE;
-  if (i == 6) return RK_ACTION;
+  switch (i) {
+    case S_SLEEP: case S_DELAY: case S_N_FROM: case S_N_TO: case S_LT1: case S_LT2: case S_LT3: return RK_EDIT;
+    case S_CAL: case S_SUN: case S_NIGHT: case S_N_OUT0: case S_N_OUT1: case S_N_OUT2: case S_N_STRIP: case S_LMAN: return RK_TOGGLE;
+    case S_LDR_RESET: return RK_ACTION;
+  }
   return RK_INFO;
 }
 static void rowSet(int i, char* l, char* v) {
   switch (i) {
-    case 0: strcpy(l, "Екран спить");   sprintf(v, "%u с", (unsigned)sleepSec); break;
-    case 1: strcpy(l, "Затримка реле"); sprintf(v, "%u с", (unsigned)switchDelaySec); break;
-    case 2: strcpy(l, "Калібр. LDR");   strcpy(v, calAuto ? "Авто" : "Фікс."); break;
-    case 3: strcpy(l, "За сонцем");     strcpy(v, sunGate ? "Вкл" : "Вимк"); break;
-    case 4: strcpy(l, "Нічне вимк.");   strcpy(v, nightOff ? "Вкл" : "Вимк"); break;
-    case 5: strcpy(l, "Година вимк.");  sprintf(v, "%02u:00", (unsigned)nightHour); break;
-    case 6: strcpy(l, "Скинути LDR");   strcpy(v, "OK"); break;
-    case 7: strcpy(l, "Межі світла");   strcpy(v, lightManual ? "Ручні" : "Авто"); break;
-    case 8: strcpy(l, "Темно до");      sprintf(v, "%.2f В", lightThr[0] / 1000.0f); break;
-    case 9: strcpy(l, "Сутінки до");    sprintf(v, "%.2f В", lightThr[1] / 1000.0f); break;
-    case 10: strcpy(l, "Світло до");    sprintf(v, "%.2f В", lightThr[2] / 1000.0f); break;
-    default: strcpy(l, "Прошивка");     strcpy(v, __DATE__); break;
+    case S_SLEEP:  strcpy(l, "Екран спить");   sprintf(v, "%u с", (unsigned)sleepSec); break;
+    case S_DELAY:  strcpy(l, "Затримка реле"); sprintf(v, "%u с", (unsigned)switchDelaySec); break;
+    case S_CAL:    strcpy(l, "Калібр. LDR");   strcpy(v, calAuto ? "Авто" : "Фікс."); break;
+    case S_SUN:    strcpy(l, "За сонцем");     strcpy(v, sunGate ? "Вкл" : "Вимк"); break;
+    case S_NIGHT:  strcpy(l, "Нічне вимк.");   strcpy(v, nightOff ? "Вкл" : "Вимк"); break;
+    case S_N_FROM: strcpy(l, " вимкнути о");   sprintf(v, "%02u:%02u", (unsigned)nightHour, (unsigned)nightMin); break;
+    case S_N_TO:   strcpy(l, " увімкнути о");  sprintf(v, "%02u:%02u", (unsigned)nightEndH, (unsigned)nightEndM); break;
+    case S_N_OUT0: case S_N_OUT1: case S_N_OUT2: case S_N_STRIP: {
+      int b = i - S_N_OUT0;
+      strcpy(l, NIGHT_OUT_LBL[b]);
+      strcpy(v, ((nightMask >> b) & 1) ? "Так" : "Ні");
+      break;
+    }
+    case S_LDR_RESET: strcpy(l, "Скинути LDR"); strcpy(v, "OK"); break;
+    case S_LMAN:   strcpy(l, "Межі світла");   strcpy(v, lightManual ? "Ручні" : "Авто"); break;
+    case S_LT1:    strcpy(l, "Темно до");      sprintf(v, "%.2f В", lightThr[0] / 1000.0f); break;
+    case S_LT2:    strcpy(l, "Сутінки до");    sprintf(v, "%.2f В", lightThr[1] / 1000.0f); break;
+    case S_LT3:    strcpy(l, "Світло до");     sprintf(v, "%.2f В", lightThr[2] / 1000.0f); break;
+    default:       strcpy(l, "Прошивка");      strcpy(v, __DATE__); break;
   }
+}
+// час ±5 хв (швидко крутиш — ±30 хв), по колу через північ
+static void adjClock(uint8_t& h, uint8_t& m, int dir, uint32_t gap) {
+  int step = gap < 110 ? 30 : 5;
+  int t = h * 60 + m;
+  t = ((t / step) * step + dir * step + 1440) % 1440;   // одразу на рівні 5 / 30 хв
+  h = t / 60; m = t % 60;
 }
 static void adjSet(int i, int dir, uint32_t gap) {
   switch (i) {
-    case 0: sleepSec = constrain((int)sleepSec + dir * (gap < 110 ? 30 : 5), 10, 600); break;
-    case 1: switchDelaySec = constrain((int)switchDelaySec + dir * (gap < 110 ? 5 : 1), 1, 120); break;
-    case 5: nightHour = (nightHour + dir + 24) % 24; break;
-    case 8: case 9: case 10: {
-      int k = i - 8;
+    case S_SLEEP:  sleepSec = constrain((int)sleepSec + dir * (gap < 110 ? 30 : 5), 10, 600); break;
+    case S_DELAY:  switchDelaySec = constrain((int)switchDelaySec + dir * (gap < 110 ? 5 : 1), 1, 120); break;
+    case S_N_FROM: adjClock(nightHour, nightMin, dir, gap); break;
+    case S_N_TO:   adjClock(nightEndH, nightEndM, dir, gap); break;
+    case S_LT1: case S_LT2: case S_LT3: {
+      int k = i - S_LT1;
       lightThr[k] = constrain((int)lightThr[k] + dir * (gap < 110 ? 100 : 20), 100, 3250);
       fixLightThr(k);
       break;
@@ -2409,11 +2466,12 @@ static void adjSet(int i, int dir, uint32_t gap) {
 }
 static void actSet(int i) {
   switch (i) {
-    case 2: calAuto = !calAuto;   break;
-    case 3: sunGate = !sunGate;   break;
-    case 4: nightOff = !nightOff; break;
-    case 7: lightManual = !lightManual; break;
-    case 6: ldrLo = ldrHi = ldrMv; saveCalib(); toast("LDR скинуто"); return;
+    case S_CAL:   calAuto = !calAuto;   break;
+    case S_SUN:   sunGate = !sunGate;   break;
+    case S_NIGHT: nightOff = !nightOff; break;
+    case S_N_OUT0: case S_N_OUT1: case S_N_OUT2: case S_N_STRIP: nightMask ^= 1 << (i - S_N_OUT0); break;
+    case S_LMAN:  lightManual = !lightManual; break;
+    case S_LDR_RESET: ldrLo = ldrHi = ldrMv; saveCalib(); toast("LDR скинуто"); return;
   }
   saveSettings();
   toast("Збережено");
@@ -2527,10 +2585,11 @@ static void rowInfo(int i, char* l, char* v) {
     }
     case 16: {
       strcpy(l, "Нічне вимк.");
-      bool act = false;
+      bool act = nightLed;
       for (int r = 0; r < NUM_RELAYS; r++) act |= nightLatch[r];
-      if (!nightOff) strcpy(v, "Вимк");
-      else sprintf(v, "%s %02u:00", act ? "діє з" : "з", (unsigned)nightHour);
+      if (!nightOff || !nightMask) strcpy(v, "Вимк");
+      else if (act) sprintf(v, "діє до %02u:%02u", (unsigned)nightEndH, (unsigned)nightEndM);
+      else          sprintf(v, "%02u:%02u-%02u:%02u", (unsigned)nightHour, (unsigned)nightMin, (unsigned)nightEndH, (unsigned)nightEndM);
       break;
     }
     case 17: strcpy(l, "Схід / захід");
@@ -3315,15 +3374,16 @@ static void webState() {
   {
     bool on; uint8_t pct, fx;
     ledTarget(on, pct, fx);
-    jf(s, "\"led\":{\"mode\":%d,\"brN\":%d,\"fxN\":%d,\"brD\":%d,\"fxD\":%d,\"on\":%s,\"pct\":%d,\"fx\":%d},",
-       ledCfg.mode, ledCfg.brN, ledCfg.fxN, ledCfg.brD, ledCfg.fxD, on ? "true" : "false", pct, fx);
+    jf(s, "\"led\":{\"mode\":%d,\"brN\":%d,\"fxN\":%d,\"brD\":%d,\"fxD\":%d,\"on\":%s,\"pct\":%d,\"fx\":%d,\"night\":%s},",
+       ledCfg.mode, ledCfg.brN, ledCfg.fxN, ledCfg.brD, ledCfg.fxD, on ? "true" : "false", pct, fx, nightLed ? "true" : "false");
   }
   s += "\"fx\":[";
   for (int i = 0; i < FX_COUNT; i++) jf(s, "%s\"%s\"", i ? "," : "", FX_NAMES[i]);
   s += "],";
   jf(s, "\"scr\":[%d,%d,%d],", scrBr[0], scrBr[1], scrBr[2]);
-  jf(s, "\"set\":{\"sleep\":%d,\"dly\":%d,\"cal\":%d,\"sun\":%d,\"nof\":%d,\"noh\":%d,\"lman\":%d,\"lt\":[%d,%d,%d],\"wdisp\":%d},",
-     sleepSec, switchDelaySec, calAuto, sunGate, nightOff, nightHour, lightManual, lightThr[0], lightThr[1], lightThr[2], webDisp);
+  jf(s, "\"set\":{\"sleep\":%d,\"dly\":%d,\"cal\":%d,\"sun\":%d,\"nof\":%d,\"noh\":%d,\"nt\":%d,\"ne\":%d,\"nmask\":%d,\"lman\":%d,\"lt\":[%d,%d,%d],\"wdisp\":%d},",
+     sleepSec, switchDelaySec, calAuto, sunGate, nightOff, nightHour, nightHour * 60 + nightMin, nightEndH * 60 + nightEndM, nightMask,
+     lightManual, lightThr[0], lightThr[1], lightThr[2], webDisp);
   if (sunDataValid()) jf(s, "\"sun\":{\"rise\":\"%02d:%02d\",\"set\":\"%02d:%02d\"},", sunRiseMin / 60, sunRiseMin % 60, sunSetMin / 60, sunSetMin % 60);
   else                s += "\"sun\":{\"rise\":\"\",\"set\":\"\"},";
   bool wv = wxValid();
@@ -3407,6 +3467,14 @@ static void webSet() {
   else if (k == "sun")   sunGate = v != 0;
   else if (k == "nof")   nightOff = v != 0;
   else if (k == "noh")   nightHour = constrain(v, 0, 23);
+  else if (k == "nt")    { v = constrain(v, 0, 1439); nightHour = v / 60; nightMin = v % 60; }   // хвилини від півночі
+  else if (k == "ne")    { v = constrain(v, 0, 1439); nightEndH = v / 60; nightEndM = v % 60; }
+  else if (k == "nmask") nightMask = v & ((1 << NIGHT_OUTS) - 1);
+  else if (k.length() == 3 && k[0] == 'n' && k[1] == 'b' && k[2] >= '0' && k[2] < '0' + NIGHT_OUTS) {
+    // перемикач «вимикати на ніч» у картці реле / стрічки: вмикає і саму функцію
+    uint8_t bit = 1 << (k[2] - '0');
+    if (v) { nightMask |= bit; nightOff = true; } else nightMask &= ~bit;
+  }
   else if (k == "lmode") ledCfg.mode = constrain(v, 0, MODE_COUNT - 1);
   else if (k == "lbrn")  ledCfg.brN = constrain(v, 0, 100);
   else if (k == "lfxn")  ledCfg.fxN = constrain(v, 0, FX_COUNT - 1);

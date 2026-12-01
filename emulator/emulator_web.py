@@ -2,6 +2,7 @@
 """HTML-емулятор контролера: справжня прошивка (build/libemu.so) + сторінка в браузері.
 
     python3 emulator/emulator_web.py          -> відкриє http://127.0.0.1:8765
+    веб-меню самої плати (той самий HTML і API):  http://127.0.0.1:8765/web
 Порт можна змінити: python3 emulator/emulator_web.py 9000
 """
 import ctypes
@@ -15,7 +16,7 @@ from urllib.parse import urlparse, parse_qs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from emulator import build_if_needed, LIB   # та сама збірка, що й для віконного емулятора
+from emu_build import build_if_needed, LIB   # та сама збірка, що й для віконного емулятора (без tkinter)
 
 build_if_needed()
 lib = ctypes.CDLL(LIB)
@@ -24,6 +25,8 @@ lib.emu_key.argtypes = [ctypes.c_char_p, ctypes.c_int]
 lib.emu_start.argtypes = [ctypes.c_char_p]
 lib.emu_state.argtypes = [ctypes.c_char_p, ctypes.c_int]
 lib.emu_led.argtypes = [ctypes.POINTER(ctypes.c_int)]
+lib.emu_api.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+lib.emu_web_page.restype = ctypes.c_char_p
 lib.emu_start(os.path.join(HERE, "emu_prefs.txt").encode())
 LOCK = threading.Lock()
 PAGE = os.path.join(HERE, "web", "index.html")
@@ -47,6 +50,17 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             with open(PAGE, "rb") as f:
                 return self.out(200, f.read(), "text/html; charset=utf-8")
+        if u.path in ("/web", "/web/"):             # веб-меню плати
+            return self.out(200, lib.emu_web_page(), "text/html; charset=utf-8")
+        if u.path in ("/api/state", "/api/set", "/api/act", "/api/fc"):
+            query = "&".join(f"{k}={v}" for k, v in q.items())
+            buf = ctypes.create_string_buffer(65536)
+            n = lib.emu_api(u.path.encode(), query.encode(), buf, 65536)
+            if n < 0:
+                return self.out(504, b'{"err":"timeout"}', "application/json")
+            return self.out(200, buf.value, "application/json; charset=utf-8")
+        if u.path.startswith("/api/"):              # сканування Wi-Fi, живий екран тощо — в емуляторі нема
+            return self.out(404, b'{"err":"emu"}', "application/json")
         if u.path == "/frame":                      # 1024 байти кадру + контраст + "екран вимкнено"
             buf = (ctypes.c_uint8 * 1024)()
             with LOCK:
