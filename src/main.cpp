@@ -553,7 +553,7 @@ static void fcLoad() {
   size_t n = wxPrefs.getBytes("fc", &fc, sizeof(fc));
   wxPrefs.end();
   fcOk = (n == sizeof(fc) && fc.magic == FC_MAGIC);
-  fcVer++;
+  fcVer = fcVer + 1;                                  // volatile: "++" застарілий у C++20
 }
 
 static void fcSave() {
@@ -706,7 +706,7 @@ static bool fetchForecast() {
         portENTER_CRITICAL(&fcMux);
         fc = nf;
         fcOk = true;
-        fcVer++;
+        fcVer = fcVer + 1;
         portEXIT_CRITICAL(&fcMux);
         fcSave();
         ok = true;
@@ -1132,7 +1132,7 @@ static void relayWrite(int i, bool on) {
   digitalWrite(RELAY_PIN[i], on ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL);
 }
 
-static uint8_t effectiveMode(int i) { return (allOff || deepOff) ? MODE_OFF : relayMode[i]; }
+static uint8_t effectiveMode(int i) { return (allOff || deepOff) ? (uint8_t)MODE_OFF : relayMode[i]; }
 
 static void applyRelays() {
   for (int i = 0; i < NUM_RELAYS; i++) {
