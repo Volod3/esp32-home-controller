@@ -154,8 +154,7 @@ svg text{fill:var(--mut);font-size:11px}
   <div class="row" style="display:block"><label>☀️ Світло: яскравість <b id="brNv"></b></label><input type="range" min="0" max="100" id="brN" data-k="lbrn"></div>
   <div class="row"><label>☀️ Ефект</label><select id="fxN" data-k="lfxn"></select></div>
   <div class="row" style="display:block"><label>🌙 Темно: яскравість <b id="brDv"></b></label><input type="range" min="0" max="100" id="brD" data-k="lbrd"></div>
-  <div class="row"><label>🌙 Ефект</label><select id="fxD" data-k="lfxd"></select></div>
-  <div class="row"><label>🌙 Вимикати на ніч<small id="nbt3"></small></label><label class="sw"><input type="checkbox" id="nb3"><i></i></label></div></div>
+  <div class="row"><label>🌙 Ефект</label><select id="fxD" data-k="lfxd"></select></div></div>
  <h2>Яскравість екрана</h2>
  <div class="card">
   <div class="row" style="display:block"><label>Звичайна <b id="s0v"></b></label><input type="range" min="5" max="100" id="s0" data-k="scr0"></div>
@@ -178,8 +177,7 @@ svg text{fill:var(--mut);font-size:11px}
   <div class="row"><label>Автокалібрування LDR<small>шкала підлаштовується сама</small></label><label class="sw"><input type="checkbox" id="cal" data-k="cal"><i></i></label></div>
   <div class="row"><label>За сонцем<small>удень (схід–захід) «Авто» не вмикає реле</small></label><label class="sw"><input type="checkbox" id="sun" data-k="sun"><i></i></label></div>
   <div class="row"><label>🌙 Вимикати на ніч<small id="nofInfo">вибране вимикається в заданий час, навіть якщо ввімкнене вручну</small></label><label class="sw"><input type="checkbox" id="nof" data-k="nof"><i></i></label></div>
-  <div class="row nBox"><label>Вимкнути о</label><input type="time" step="300" id="nt" data-k="nt"></div>
-  <div class="row nBox"><label>Увімкнути знову о</label><input type="time" step="300" id="ne" data-k="ne"></div>
+  <div class="row nBox"><label>Вимкнути о<small id="neInfo">і до заходу сонця — далі як звичайно</small></label><input type="time" step="300" id="nt" data-k="nt"></div>
   <div class="row nBox" style="display:block"><label>Що вимикати<small>можна кілька</small></label><div id="nOuts" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px"></div></div>
   <div class="row"><label>Калібрування LDR<small id="ldrRange"></small></label><button class="btn ghost" onclick="act('calreset')">Скинути</button></div></div>
  <h2>Слова освітленості</h2>
@@ -267,17 +265,17 @@ bindRange('brN',pct);bindRange('brD',pct);bindRange('s0',pct);bindRange('s1',pct
 ['fxN','fxD'].forEach(id=>$(id).onchange=e=>set(e.target.dataset.k,e.target.value));
 // нічне вимкнення: час — хвилини від півночі; «що вимикати» — бітова маска (0..2 реле, 3 — стрічка)
 const hm=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0'),mins=v=>{const[a,b]=(v||'0:0').split(':');return(+a)*60+(+b)};
-['nt','ne'].forEach(id=>{const e=$(id);e.oninput=()=>lock[id]=Date.now();e.onchange=()=>{if(e.value)set(id,mins(e.value))}});
-$('nb3').onchange=e=>set('nb3',e.target.checked?1:0);
-function nightUi(s){const st=s.set,on=!!st.nof,span=hm(st.nt)+'–'+hm(st.ne),names=s.relays.map(r=>r.name).concat(['LED-стрічка']);
+['nt'].forEach(id=>{const e=$(id);e.oninput=()=>lock[id]=Date.now();e.onchange=()=>{if(e.value)set(id,mins(e.value))}});
+function nightUi(s){const st=s.set,on=!!st.nof,span='з '+hm(st.nt)+' до заходу сонця ('+hm(st.ne)+')',names=s.relays.map(r=>r.name);
  document.querySelectorAll('.nBox').forEach(e=>e.style.opacity=on?1:.4);
- ['nt','ne'].forEach(id=>{if(!(lock[id]&&Date.now()-lock[id]<2500))$(id).value=hm(st[id])});
+ if(!(lock.nt&&Date.now()-lock.nt<2500))$('nt').value=hm(st.nt);
+ setT($('neInfo'),'і до заходу сонця'+(s.sun.set?' ('+s.sun.set+')':', без прогнозу — до '+hm(st.ne))+' — далі як звичайно');
  const box=$('nOuts');if(box.children.length!=names.length){box.innerHTML='';names.forEach((n,i)=>{const c=document.createElement('span');c.className='chip tg';c.textContent=n;c.onclick=()=>{lock.nmask=Date.now();c.classList.toggle('on');set('nmask',(S.set.nmask^(1<<i)))};box.appendChild(c)})}
  if(!(lock.nmask&&Date.now()-lock.nmask<2500))[...box.children].forEach((c,i)=>c.classList.toggle('on',!!(st.nmask>>i&1)));
- const act=s.relays.some(r=>r.night)||s.led.night;
- setT($('nofInfo'),!on?'вибране вимикається в заданий час, навіть якщо ввімкнене вручну':!st.nmask?'нічого не вибрано':act?'зараз діє — до '+hm(st.ne):'щодня '+span);
+ const act=s.relays.some(r=>r.night);
+ setT($('nofInfo'),!on?'вибране вимикається в заданий час, навіть якщо ввімкнене вручну':!st.nmask?'нічого не вибрано':act?'зараз діє — до '+hm(st.ne)+' (захід сонця)':'щодня '+span);
  for(let i=0;i<names.length;i++){const e=$('nb'+i);if(!e)continue;if(!(lock['nb'+i]&&Date.now()-lock['nb'+i]<2500))e.checked=on&&!!(st.nmask>>i&1);
-  const t=$('nbt'+i),night=i<3?s.relays[i].night:s.led.night;if(t)setT(t,night?'вимкнено до '+hm(st.ne):(on&&(st.nmask>>i&1)?span:'з '+hm(st.nt)+' до '+hm(st.ne)))}}
+  const t=$('nbt'+i),night=s.relays[i].night;if(t)setT(t,night?'вимкнено до заходу сонця ('+hm(st.ne)+')':span)}}
 function seg(el,cur,key){if(!el.children.length){MODES.forEach((m,i)=>{const b=document.createElement('button');b.textContent=m;b.onclick=()=>{[...el.children].forEach(x=>x.classList.toggle('act',x==b));set(key,i)};el.appendChild(b)})}if(lock[key]&&Date.now()-lock[key]<2500)return;[...el.children].forEach((b,i)=>b.classList.toggle('act',i==cur))}
 function batCls(p){return p>=50?'ok':p>=20?'warn':'bad'}
 function setH(el,h){if(el._h!==h){el._h=h;el.innerHTML=h}}   // перебудовувати лише коли змінилось
@@ -302,7 +300,7 @@ function render(){if(!S)return;const s=S;
  $('ldrW').textContent=s.ldr.absent?'Фоторезистор не підключено':s.ldr.word;$('ldrDp').textContent=s.daypart||'—';$('ldrMv').textContent=s.ldr.absent?'—':s.ldr.mv+' мВ · '+s.ldr.pct+'%';$('ldrB').style.width=s.ldr.pct+'%';
  setH($('relChips'),s.relays.map(r=>`<span class="chip"><span class="dot ${r.on?'on':''}"></span>${r.n} · ${MODES[r.mode]}</span>`).join(''));
  relCards();
- seg($('ledMode'),s.led.mode,'lmode');$('ledNow').textContent=s.led.on?s.fx[s.led.fx]+' '+s.led.pct+'%':(s.led.night&&s.led.mode!=1?'🌙 до '+hm(s.set.ne):'вимкнено');$('ledNow').className='pill '+(s.led.on?'on':'');
+ seg($('ledMode'),s.led.mode,'lmode');$('ledNow').textContent=s.led.on?s.fx[s.led.fx]+' '+s.led.pct+'%':'вимкнено';$('ledNow').className='pill '+(s.led.on?'on':'');
  ['fxN','fxD'].forEach(id=>{const e=$(id);if(!e.options.length)s.fx.forEach((f,i)=>e.add(new Option(f,i)));if(!(lock[e.dataset.k]&&Date.now()-lock[e.dataset.k]<2500))e.value=id=='fxN'?s.led.fxN:s.led.fxD});
  setRange('brN',s.led.brN,pct);setRange('brD',s.led.brD,pct);setRange('s0',s.scr[0],pct);setRange('s0h',s.scr[0],pct);$('wakeBtn').textContent=s.disp.asleep?'Розбудити':'Заставка';setRange('s1',s.scr[1],pct);setRange('s2',s.scr[2],pct);
  setRange('sl',s.set.sleep,sec);setRange('dl',s.set.dly,v=>v+' с');
